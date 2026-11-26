@@ -124,9 +124,12 @@ function setVal(aid, plotId, tn, code, val) {
   (S.meas[aid] = S.meas[aid] || {})[key(plotId, tn)] = {values: vals, t: new Date().toISOString(), x: false};
   save('meas');
 }
+const KEEP = ['survival', 'tree_status', 'general_notes'];   // still asked when a tree is dead or absent
+function isDeadVals(v) { return (v.survival !== undefined && v.survival !== '' && String(v.survival) === '0') || (v.tree_status !== undefined && v.tree_status !== '' && Number(v.tree_status) >= 40); }
+function retiredWhy(aid, plotId, tn) { return ((S.pkgs[aid].dead) || {})[key(plotId, tn)]; }
 function treesDone(aid, plot) {
-  const n = S.pkgs[aid].trial.trees_per_plot || 0; let d = 0;
-  for (let i = 1; i <= n; i++) if (Object.keys(curVals(aid, plot.id, i)).length) d++;
+  const total = S.pkgs[aid].trial.trees_per_plot || 0; let d = 0, n = 0;
+  for (let i = 1; i <= total; i++) { if (retiredWhy(aid, plot.id, i)) continue; n++; if (Object.keys(curVals(aid, plot.id, i)).length) d++; }
   return [d, n];
 }
 function shownVars(pkg) {
@@ -329,9 +332,11 @@ function vTree() {
     <button class="s sm" id="nx" ${idx < pkg.plots.length - 1 ? '' : 'disabled'}>Plot ${idx < pkg.plots.length - 1 ? pkg.plots[idx + 1].plot : ''} ›</button></div>
     ${pkg.variables.some(v => v.code === 'tree_status') ? '<button class="s sm" id="allh" style="width:100%;margin-top:8px">All empty trees: 10 Healthy</button>' : ''}</div>`;
   for (let t = 1; t <= n; t++) {
-    const vals = curVals(V.aid, plot.id, t), done = Object.keys(vals).length > 0;
+    const why = retiredWhy(V.aid, plot.id, t);
+    if (why) { html += `<div class="card tree" id="tc${t}" style="opacity:.6"><h3>Tree ${t}</h3><span class="muted">Dead or absent at an earlier measurement (${esc(why)}). Skipped.</span></div>`; continue; }
+    const vals = curVals(V.aid, plot.id, t), done = Object.keys(vals).length > 0, dead = isDeadVals(vals);
     html += `<div class="card tree ${done ? 'done' : ''}" id="tc${t}"><h3>Tree ${t}<button class="s sm" data-clr="${t}" type="button">Clear</button></h3>
-      ${vars.map(v => fieldHtml(v, t, vals[v.code])).join('')}</div>`;
+      ${vars.filter(v => !dead || KEEP.includes(v.code)).map(v => fieldHtml(v, t, vals[v.code])).join('')}${dead ? '<p class="muted" style="margin:8px 0 0">Dead or absent: other measurements skipped.</p>' : ''}</div>`;
   }
   $('#app').innerHTML = html;
   const mark = t => { const done = Object.keys(curVals(V.aid, plot.id, t)).length > 0; $('#tc' + t).classList.toggle('done', done); };
@@ -341,18 +346,38 @@ function vTree() {
     setVal(V.aid, plot.id, +inp.dataset.t, v.code, v.type === 'real' ? (inp.value.trim() === '' || isNaN(inp.value) ? '' : +inp.value) : inp.value.trim());
     mark(+inp.dataset.t);
   });
-  $('#app').querySelectorAll('select[data-c]').forEach(s => s.onchange = () => { setVal(V.aid, plot.id, +s.dataset.t, s.dataset.c, s.value === '' ? '' : +s.value); mark(+s.dataset.t); });
+  // when survival or status makes a tree dead/absent, drop its other measurements and redraw the card
+  const afterChange = (t, code, wasDead) => {
+    if (!KEEP.includes(code) || code === 'general_notes') return false;
+    const vals = curVals(V.aid, plot.id, t), nowDead = isDeadVals(vals);
+    if (nowDead) {
+      const others = Object.keys(vals).filter(c => !KEEP.includes(c));
+      if (others.length && !wasDead && !confirm('Tree ' + t + ' is dead or absent. Remove its other measurements?')) {
+        setVal(V.aid, plot.id, t, code, ''); const y = window.scrollY; vTree(); window.scrollTo(0, y); return true;
+      }
+      others.forEach(c => setVal(V.aid, plot.id, t, c, ''));
+    }
+    if (nowDead !== wasDead) { const y = window.scrollY; vTree(); window.scrollTo(0, y); return true; }
+    return false;
+  };
+  $('#app').querySelectorAll('select[data-c]').forEach(s => s.onchange = () => {
+    const t = +s.dataset.t, was = isDeadVals(curVals(V.aid, plot.id, t));
+    setVal(V.aid, plot.id, t, s.dataset.c, s.value === '' ? '' : +s.value);
+    if (!afterChange(t, s.dataset.c, was)) mark(t);
+  });
   $('#app').querySelectorAll('.seg[data-c]').forEach(sg => sg.querySelectorAll('button').forEach(b => b.onclick = () => {
+    const t = +sg.dataset.t, was = isDeadVals(curVals(V.aid, plot.id, t));
     const on = b.classList.contains('on'); sg.querySelectorAll('button').forEach(x => x.classList.remove('on'));
     if (!on) b.classList.add('on');
-    setVal(V.aid, plot.id, +sg.dataset.t, sg.dataset.c, on ? '' : +b.dataset.v); mark(+sg.dataset.t);
+    setVal(V.aid, plot.id, t, sg.dataset.c, on ? '' : +b.dataset.v);
+    if (!afterChange(t, sg.dataset.c, was)) mark(t);
   }));
   $('#app').querySelectorAll('[data-clr]').forEach(b => b.onclick = () => {
     if (!confirm('Clear all values for tree ' + b.dataset.clr + '?')) return;
     (S.meas[V.aid] = S.meas[V.aid] || {})[key(plot.id, +b.dataset.clr)] = {values: {}, t: new Date().toISOString(), x: false}; save('meas'); vTree();
   });
   if ($('#allh')) $('#allh').onclick = () => {
-    for (let t = 1; t <= n; t++) if (!Object.keys(curVals(V.aid, plot.id, t)).length) setVal(V.aid, plot.id, t, 'tree_status', 10);
+    for (let t = 1; t <= n; t++) if (!retiredWhy(V.aid, plot.id, t) && !Object.keys(curVals(V.aid, plot.id, t)).length) setVal(V.aid, plot.id, t, 'tree_status', 10);
     vTree(); toast('Empty trees set to 10');
   };
   $('#pv').onclick = () => { V.plotId = pkg.plots[idx - 1].id; vTree(); window.scrollTo(0, 0); };
